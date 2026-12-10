@@ -20,44 +20,70 @@ class CallService {
   // Initialize Agora
   Future<bool> initAgora() async {
     try {
-      // Request microphone permission
-      final status = await Permission.microphone.request();
-      if (!status.isGranted) {
+      final microphonePermission = await Permission.microphone.request();
+      if (!microphonePermission.isGranted) {
         print('❌ Microphone permission denied');
         return false;
       }
 
-      // Release any existing engine
-      if (_engine != null) {
-        await _engine!.leaveChannel();
-        await _engine!.release();
-        _engine = null;
+      // Release a previous engine instance before creating another one.
+      final previousEngine = _engine;
+      _engine = null;
+      if (previousEngine != null) {
+        try {
+          await previousEngine.leaveChannel();
+        } catch (_) {
+          // The engine may not have joined a channel yet.
+        }
+        try {
+          await previousEngine.release();
+        } catch (e) {
+          print('⚠️ Previous Agora engine release warning: $e');
+        }
       }
 
-      // Create engine
-      _engine = createAgoraRtcEngine();
-      
-      _isSpeakerOn = true;
+      final appId = AppConfig.agoraAppId.trim();
+      if (appId.isEmpty) {
+        throw StateError('Agora App ID is missing in AppConfig.');
+      }
 
-print('✅ Agora audio enabled');
-      // Enable audio
-      await _engine!.enableAudio();
-      
-      // Set audio profile for voice call
-      await _engine!.setAudioProfile(
+      final engine = createAgoraRtcEngine();
+      _engine = engine;
+
+      // Agora requires initialize() before enableAudio(), setAudioProfile(),
+      // setEnableSpeakerphone(), or joinChannel().
+      await engine.initialize(
+        RtcEngineContext(
+          appId: appId,
+          channelProfile: ChannelProfileType.channelProfileCommunication,
+        ),
+      );
+
+      await engine.enableAudio();
+      await engine.setAudioProfile(
         profile: AudioProfileType.audioProfileDefault,
         scenario: AudioScenarioType.audioScenarioChatroom,
       );
 
-      // Enable speaker by default
-      await _engine!.setEnableSpeakerphone(true);
+      await engine.setEnableSpeakerphone(true);
       _isSpeakerOn = true;
+      _isMuted = false;
+      _isInCall = false;
 
-      print('✅ Agora audio enabled');
+      print('✅ Agora engine initialized and audio enabled');
       return true;
-
     } catch (e) {
       print('❌ Agora init error: $e');
+
+      final failedEngine = _engine;
+      _engine = null;
+      if (failedEngine != null) {
+        try {
+          await failedEngine.release();
+        } catch (releaseError) {
+          print('⚠️ Agora cleanup error: $releaseError');
+        }
+      }
       return false;
     }
   }
