@@ -56,6 +56,19 @@ class CallSignalingService {
     });
   }
 
+  // Observe call state changes while a participant is in the call screen.
+  Stream<String?> listenToCallStatus(String channelId) {
+    return _firestore
+        .collection('activeCalls')
+        .doc(channelId)
+        .snapshots()
+        .map((snapshot) {
+      if (!snapshot.exists) return null;
+      final status = snapshot.data()?['status'];
+      return status is String ? status : null;
+    });
+  }
+
   // Accept call
   Future<void> acceptCall(String channelId) async {
     await _firestore

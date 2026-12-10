@@ -30,7 +30,9 @@ class _CallScreenState extends State<CallScreen> {
   bool _isLoading = true;
   int _callDuration = 0;
   Timer? _timer;
+  StreamSubscription<String?>? _callStatusSubscription;
   DateTime? _callStartTime;
+  bool _isEnding = false;
   String _statusText = 'Connecting...';
   late String _channelId;
 
@@ -42,54 +44,87 @@ class _CallScreenState extends State<CallScreen> {
     _channelId = widget.channelId ?? _signalingService.getChannelId(
       widget.remoteUser.userId,
     );
-    _startCall();
+    // Track remote hang-up/decline events for both outgoing and incoming calls.
+    _callStatusSubscription = _signalingService
+        .listenToCallStatus(_channelId)
+        .listen((status) {
+      if (status == 'ended' || status == 'declined') {
+        unawaited(
+          _endCall(
+            notifyRemote: false,
+            status: status == 'declined' ? 'declined' : 'completed',
+          ),
+        );
+      }
+    });
+
+    unawaited(_startCall());
   }
 
   Future<void> _startCall() async {
-    // Save call invitation to Firestore so other user can join
-    await _signalingService.initiateCall(
-      receiverId: widget.remoteUser.userId,
-      channelId: _channelId,
+    try {
+      // The caller creates the invitation. The callee must not overwrite it
+      // when accepting, or the caller/receiver identities are reversed.
+      if (!widget.isIncoming) {
+        await _signalingService.initiateCall(
+          receiverId: widget.remoteUser.userId,
+          channelId: _channelId,
+        );
+      }
+
+      await _callService.joinCall(
+        channelId: _channelId,
+        onUserJoined: (uid) {
+          if (!mounted || _isEnding || _isCallConnected) return;
+          setState(() {
+            _isCallConnected = true;
+            _isLoading = false;
+            _statusText = 'Connected';
+            _callStartTime ??= DateTime.now();
+          });
+          _startTimer();
+        },
+        onUserLeft: (uid) {
+          unawaited(_endCall());
+        },
+        onJoinSuccess: () {
+          if (!mounted || _isEnding) return;
+          setState(() {
+            _isLoading = false;
+            _statusText = widget.isIncoming
+                ? 'Connecting...'
+                : 'Ringing...';
+          });
+        },
+        onError: (error) {
+          _showCallError(error);
+        },
+      );
+    } catch (error) {
+      _showCallError(error.toString());
+    }
+  }
+
+  void _showCallError(String error) {
+    if (!mounted || _isEnding) return;
+
+    setState(() {
+      _isLoading = false;
+      _statusText = 'Connection failed';
+    });
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Call error: $error'),
+        backgroundColor: Colors.red,
+      ),
     );
 
-    await _callService.joinCall(
-      channelId: _channelId,
-      onUserJoined: (uid) {
-        setState(() {
-          _isCallConnected = true;
-          _isLoading = false;
-          _statusText = 'Connected';
-          _callStartTime = DateTime.now();
-        });
-        _startTimer();
-      },
-      onUserLeft: (uid) {
-        _endCall();
-      },
-      onJoinSuccess: () {
-        setState(() {
-          _isLoading = false;
-          _statusText = widget.isIncoming ? 'Connected' : 'Ringing...';
-        });
-      },
-      onError: (error) {
-        setState(() {
-          _isLoading = false;
-          _statusText = 'Connection failed';
-        });
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Call error: $error'),
-              backgroundColor: Colors.red,
-            ),
-          );
-        }
-      },
-    );
+    unawaited(_endCall(status: 'failed'));
   }
 
   void _startTimer() {
+    _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (mounted) setState(() => _callDuration++);
     });
@@ -101,19 +136,36 @@ class _CallScreenState extends State<CallScreen> {
     return '$mins:$secs';
   }
 
-  Future<void> _endCall() async {
+  Future<void> _endCall({
+    bool notifyRemote = true,
+    String status = 'completed',
+  }) async {
+    if (_isEnding) return;
+    _isEnding = true;
+
     _timer?.cancel();
+    _timer = null;
     final endTime = DateTime.now();
 
-    await _signalingService.endCall(_channelId);
+    if (notifyRemote) {
+      try {
+        await _signalingService.endCall(_channelId);
+      } catch (error) {
+        debugPrint('Unable to update call status: $error');
+      }
+    }
 
     if (_callStartTime != null) {
-      await _callService.saveCallLog(
-        receiverId: widget.remoteUser.userId,
-        startTime: _callStartTime!,
-        endTime: endTime,
-        status: 'completed',
-      );
+      try {
+        await _callService.saveCallLog(
+          receiverId: widget.remoteUser.userId,
+          startTime: _callStartTime!,
+          endTime: endTime,
+          status: status,
+        );
+      } catch (error) {
+        debugPrint('Unable to save call log: $error');
+      }
     }
 
     await _callService.leaveCall();
@@ -133,7 +185,8 @@ class _CallScreenState extends State<CallScreen> {
   @override
   void dispose() {
     _timer?.cancel();
-    _callService.dispose();
+    _callStatusSubscription?.cancel();
+    unawaited(_callService.dispose());
     super.dispose();
   }
 
